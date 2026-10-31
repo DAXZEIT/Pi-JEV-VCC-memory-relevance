@@ -51,6 +51,7 @@
   },
   "scripts": {
     "typecheck": "tsc -p tsconfig.json",
+    "test:relevance": "node --test tests/test_relevance.mjs",
     "prepack": "rm -rf jev/protocol/__pycache__ jev/protocol/common/__pycache__"
   },
   "devDependencies": {

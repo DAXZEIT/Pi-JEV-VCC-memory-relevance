@@ -198,7 +198,7 @@ implementing `docs/scorer-contract.md`.
 `JEV_CMD` is a **trusted-executable boundary**: the configured path is
 invoked directly (no shell) and is fully trusted — it receives the scoring
 state as a file argument and runs with your privileges. The extension
-validates it once when the local backend is selected (must be a regular,
+validates it when local readiness is checked (must be a regular,
 executable file) and skips scoring with a clear log entry otherwise.
 
 **Platform:** the local scorer is a POSIX script (Python + curl) — Windows
@@ -256,11 +256,46 @@ The extension reads `~/.pi/agent/memory_index.json` by default
 
 ---
 
+## Runtime control in Pi
+
+Use `/relevance` to inspect the current state, selected backend and configured
+prerequisites (no network probe or scoring is performed).
+
+| Command | Effect |
+|---|---|
+| `/relevance` | Show ON/OFF, backend, prerequisites and settings path |
+| `/relevance off` | Disable cold-start, post-compaction and on-demand scoring |
+| `/relevance on` | Enable the last selected backend |
+| `/relevance cloud` | Select hosted JEV and enable scoring |
+| `/relevance local` | Select the local scorer and enable scoring |
+
+Arguments are case-insensitive and support completion. Changes take effect
+immediately in this runtime and are saved atomically to
+`~/.pi/agent/relevance.json` (under `PI_CODING_AGENT_DIR` when overridden).
+Saved settings take precedence over `PI_JEV_BACKEND`, survive `/reload` and
+apply to future launches. Other open sessions retain their own state until
+reloaded/restarted; concurrent saves use last-writer-wins semantics.
+Without a settings file, the existing environment/default behavior is unchanged.
+An unreadable or invalid settings file disables scoring rather than falling back
+to a backend; explicitly select `local` or `cloud` to recover.
+
+OFF leaves `memory_relevance` registered with a disabled description; attempts
+to call it fail explicitly **without invoking a scorer or reading the index**.
+Previously delivered hints are not removed from the conversation. The separate
+`jev` CLI is not affected. A settings change is refused while scoring is running;
+retry after completion.
+
+There is **no automatic fallback** between backends. Selecting `cloud` explicitly
+allows the data egress described above and still requires `OPENROUTER_API_KEY`
+in the Pi process environment. Missing credentials/CLI produce an unavailable
+notice, not a silent fallback; the selected backend remains saved. Status checks
+only validate local prerequisites, not endpoint health or index contents.
+
 ## Configuration
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `PI_JEV_BACKEND` | `jev` | `jev` (hosted) or `local` |
+| `PI_JEV_BACKEND` | `jev` | Initial backend: `jev` (hosted) or `local`; saved `/relevance` settings take precedence |
 | `PI_JEV_MODEL` | `typesafe/jev-1.13` | hosted model id (pinned) |
 | `PI_JEV_ENDPOINT` | OpenRouter decisions API | hosted endpoint override; changing it changes the egress destination |
 | `OPENROUTER_API_KEY` | — | the only credential the hosted lane reads |
@@ -423,6 +458,20 @@ block size or claim retrieval quality. Durable shared-prefix reuse remains an
 open issue on the measured active runtime. No production activation is implied.
 
 ---
+
+## Runtime-control tests
+
+With Node.js >= 22.18 (native TypeScript loading):
+
+```bash
+npm run typecheck
+npm run test:relevance
+```
+
+The tests use an isolated temporary home/agent directory, a real fake-CLI
+subprocess and a hosted transport double. They require no GPU, API credentials
+or external network requests. `tests/smoke_relevance_rpc.py` additionally checks
+the actual installed Pi RPC command path and restart persistence (`pi` on PATH).
 
 ## License
 

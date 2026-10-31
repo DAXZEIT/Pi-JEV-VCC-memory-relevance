@@ -51,6 +51,7 @@
  * (see examples/memory_index.example.json + scripts/build-index.py).
  */
 import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import {
   accessSync,
   appendFileSync,
@@ -58,6 +59,8 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  renameSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
@@ -76,7 +79,43 @@ type PiOn = { on?: (event: string, handler: (event?: any, ctx?: any) => unknown)
 const JEV = process.env.JEV_CMD ?? path.join(os.homedir(), ".local", "bin", "jev");
 // Backend selection (spec §2.3/§9). Public default: hosted JEV (§22 step 5) —
 // zero-dependency install; the local lane is the advanced zero-egress option.
-const BACKEND = (process.env.PI_JEV_BACKEND ?? "jev").toLowerCase();
+const INITIAL_BACKEND = (process.env.PI_JEV_BACKEND ?? "jev").toLowerCase();
+// Read once per factory: other live sessions cannot silently change egress.
+const agentDir = process.env.PI_CODING_AGENT_DIR ?? path.join(os.homedir(), ".pi", "agent");
+const SETTINGS = path.join(agentDir.replace(/^~(?=$|\/)/, os.homedir()), "relevance.json");
+type Backend = "local" | "jev";
+interface RelevanceSettings {
+  enabled: boolean;
+  backend: Backend | null; // invalid config, never an implicit fallback
+}
+const readSettings = (): { settings: RelevanceSettings; error?: string } => {
+  try {
+    const saved = JSON.parse(readFileSync(SETTINGS, "utf8"));
+    if (saved?.version !== 1 || typeof saved.enabled !== "boolean" ||
+        !(saved.backend === "local" || saved.backend === "jev" || (saved.backend === null && !saved.enabled))) {
+      throw new Error("invalid settings");
+    }
+    return { settings: { enabled: saved.enabled, backend: saved.backend } };
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "ENOENT") {
+      return { settings: { enabled: false, backend: null }, error: `Invalid or unreadable ${SETTINGS}; scoring disabled. Select /relevance local or cloud to recover.` };
+    }
+  }
+  if (INITIAL_BACKEND === "local" || INITIAL_BACKEND === "jev") {
+    return { settings: { enabled: true, backend: INITIAL_BACKEND } };
+  }
+  return { settings: { enabled: false, backend: null }, error: 'Invalid PI_JEV_BACKEND (expected "jev" or "local"); scoring disabled. Select /relevance local or cloud.' };
+};
+const saveSettings = (settings: RelevanceSettings): void => {
+  mkdirSync(path.dirname(SETTINGS), { recursive: true });
+  const temp = `${SETTINGS}.${randomUUID()}.tmp`;
+  try {
+    writeFileSync(temp, JSON.stringify({ version: 1, ...settings }, null, 2) + "\n", { mode: 0o600, flag: "wx" });
+    renameSync(temp, SETTINGS);
+  } finally {
+    rmSync(temp, { force: true });
+  }
+};
 const JEV_MODEL = process.env.PI_JEV_MODEL ?? "typesafe/jev-1.13"; // pinned, never a floating alias (spec §14)
 const JEV_ENDPOINT = process.env.PI_JEV_ENDPOINT ?? "https://openrouter.ai/api/alpha/decisions"; // alpha path (spec AM8)
 const INDEX = process.env.JEV_MEMORY_INDEX ?? path.join(os.homedir(), ".pi", "agent", "memory_index.json");
@@ -91,8 +130,6 @@ const COLD_TIMEOUT_S = 90; // scorer budget at cold start — the user is waitin
 // 45 s était dépassé (exit 2 du CLI) — 90 s = marge ~2.8×.
 const COLD_MIN_PROMPT_CHARS = 30; // shorter = no signal (slash-commands included)
 const COLD_STATE_MAX_CHARS = 2000; // state = prompt head (the anchor carries the rest)
-
-let busy = false;
 
 const log = (entry: Record<string, unknown>): void => {
   try {
@@ -179,7 +216,7 @@ const sortRows = (mems: MemoryEntry[], yesById: Map<string, number>): Array<{ id
 // LOCAL — the reference scorer: `jev ask` CLI on the loopback logit server.
 export class LocalCliScorer implements RelevanceScorer {
   readonly backend = "local" as const;
-  private readonly readiness = (() => {
+  usable(): { ok: boolean; why: string } {
     try {
       if (!statSync(JEV).isFile()) return { ok: false, why: `not a regular file: ${JEV}` };
       accessSync(JEV, constants.X_OK);
@@ -192,17 +229,14 @@ export class LocalCliScorer implements RelevanceScorer {
           : `scorer not found: ${JEV} — install the jev skill or set JEV_CMD`,
       };
     }
-  })();
-
-  usable(): { ok: boolean; why: string } {
-    return this.readiness;
   }
 
   score(state: string, mems: MemoryEntry[], framing: Framing, opts: ScoreOptions): Promise<RelevanceResult> {
     return new Promise((resolve, reject) => {
       const t0 = Date.now();
-      if (!this.readiness.ok) {
-        reject(new Error(`scorer unavailable: ${this.readiness.why}`));
+      const readiness = this.usable();
+      if (!readiness.ok) {
+        reject(new Error(`scorer unavailable: ${readiness.why}`));
         return;
       }
       try {
@@ -291,23 +325,7 @@ export class JevRemoteScorer implements RelevanceScorer {
   }
 }
 
-const scorer: RelevanceScorer | null =
-  BACKEND === "jev" ? new JevRemoteScorer() : BACKEND === "local" ? new LocalCliScorer() : null;
-if (!scorer) {
-  // Invalid config must NEVER silently select a backend (a typo falling back
-  // to local would execute JEV_CMD; falling back to hosted would egress).
-  log({
-    event: "config-error",
-    var: "PI_JEV_BACKEND",
-    value: process.env.PI_JEV_BACKEND ?? null,
-    expected: "jev|local",
-    effect: "relevance scoring disabled",
-  });
-}
-const scorerUnusable = { ok: false, why: 'invalid PI_JEV_BACKEND (expected "jev" or "local") — relevance scoring disabled' };
-const scorerBackend = (): "local" | "jev" | "disabled" => scorer?.backend ?? "disabled";
-
-const deliver = (pi: unknown, rows: Array<{ id: string; score: number }>): void => {
+const deliver = (pi: unknown, rows: Array<{ id: string; score: number }>, backend: Backend): void => {
   const piAny = pi as {
     sendMessage?: (
       m: { customType: string; content: string; display: boolean },
@@ -324,12 +342,12 @@ const deliver = (pi: unknown, rows: Array<{ id: string; score: number }>): void 
   // post-compaction response; idle (manual compact outside a run) = direct
   // append, in context at the next turn.
   piAny.sendMessage(
-    { customType: "memory_relevance", content: buildRelevanceBlock(rows), display: false },
+    { customType: "memory_relevance", content: buildRelevanceBlock(rows, backend), display: false },
     { deliverAs: "steer" },
   );
 };
 
-const buildRelevanceBlock = (rows: Array<{ id: string; score: number }>, limit = 10): string => {
+const buildRelevanceBlock = (rows: Array<{ id: string; score: number }>, backend: Backend, limit = 10): string => {
   // Graduated scores (not a binary) — the agent calibrates where to cut.
   // Push (cold start/post-compaction) = top-10 by default: what matters is
   // not the raw score but the distance to the ~0.001 noise floor — even a
@@ -346,7 +364,6 @@ const buildRelevanceBlock = (rows: Array<{ id: string; score: number }>, limit =
   // questions in FRAMINGS, not this line).
   // Noise-floor wording is per-backend (spec AM10): local raw logits show a
   // ~0.000-0.001 floor; hosted JEV quantizes scores to 2 decimals (floor ≈ 0.00-0.01).
-  const backend = scorerBackend();
   const floor = backend === "jev" ? "0.00-0.01" : backend === "local" ? "0.000-0.001" : "n/a";
   const scorerName = backend === "jev" ? "hosted JEV" : backend === "local" ? "local" : "disabled";
   const lines = rows.slice(0, limit).map((r) => `${r.id}.md: ${r.score.toFixed(3)}`);
@@ -359,13 +376,91 @@ const buildRelevanceBlock = (rows: Array<{ id: string; score: number }>, limit =
 };
 
 export default (pi: unknown): void => {
-  log({ event: "loaded" });
+  let busy = false;
+  let active = true;
+  const initial = readSettings();
+  let settings = initial.settings;
+  let configError = initial.error;
+  let scorer: RelevanceScorer | null = null;
+  const getScorer = (): RelevanceScorer => {
+    if (!settings.enabled) throw new Error("memory_relevance: disabled; use /relevance on to enable");
+    if (!settings.backend) throw new Error(configError ?? "No backend selected; use /relevance local or cloud");
+    return scorer ??= settings.backend === "jev" ? new JevRemoteScorer() : new LocalCliScorer();
+  };
+  const describe = (): string => {
+    const backend = settings.backend === "jev" ? "cloud (hosted JEV)" : settings.backend ?? "none";
+    let availability = "not checked while OFF";
+    if (settings.enabled) {
+      const ready = getScorer().usable();
+      availability = ready.ok
+        ? `configured${existsSync(INDEX) ? "" : `; missing index: ${INDEX}`} (endpoint not probed)`
+        : `unavailable: ${ready.why}`;
+    }
+    return `Relevance ${settings.enabled ? "ON" : "OFF"} · ${backend} · ${availability}${busy ? " · scoring in progress" : ""}\n` +
+      `${configError ? configError + "\n" : ""}Settings: ${SETTINGS}\n` +
+      (settings.enabled && settings.backend === "jev" ? "Cloud sends scoring state + index descriptions to the configured JEV endpoint.\n" : "") +
+      "Usage: /relevance on | off | cloud | local";
+  };
+  log({ event: "loaded", enabled: settings.enabled, backend: settings.backend });
+  if (configError) log({ event: "config-error", error: configError });
+  (pi as PiOn).on?.("session_shutdown", () => { active = false; });
+
+  const piCommands = pi as { registerCommand?: (name: string, command: {
+    description: string;
+    getArgumentCompletions: (prefix: string) => Array<{ value: string; label: string }> | null;
+    handler: (args: string, ctx: any) => Promise<void>;
+  }) => void };
+  piCommands.registerCommand?.("relevance", {
+    description: "Memory relevance: status, on, off, cloud or local (persistent)",
+    getArgumentCompletions: (prefix) => {
+      const matches = ["on", "off", "cloud", "local"].filter((s) => s.startsWith(prefix.trim().toLowerCase()));
+      return matches.length ? matches.map((value) => ({ value, label: value })) : null;
+    },
+    handler: async (args, ctx) => {
+      const action = args.trim().toLowerCase();
+      if (!action) {
+        ctx.ui.notify(describe(), "info");
+        return;
+      }
+      if (!["on", "off", "cloud", "local"].includes(action)) {
+        ctx.ui.notify("Usage: /relevance on | off | cloud | local", "warning");
+        return;
+      }
+      if (busy) {
+        ctx.ui.notify("Relevance scoring is running; retry after it finishes. Settings unchanged.", "warning");
+        return;
+      }
+      const next: RelevanceSettings = {
+        enabled: action !== "off",
+        backend: action === "cloud" ? "jev" : action === "local" ? "local" : settings.backend,
+      };
+      if (next.enabled && !next.backend) {
+        ctx.ui.notify("No valid backend selected. Use /relevance local or /relevance cloud first.", "warning");
+        return;
+      }
+      try {
+        // Persist before changing runtime: failed writes leave both unchanged.
+        saveSettings(next);
+      } catch {
+        ctx.ui.notify(`Cannot save ${SETTINGS}; settings unchanged.`, "error");
+        return;
+      }
+      settings = next;
+      configError = undefined;
+      scorer = null; // lazy; OFF must not even probe JEV_CMD
+      registerMemoryTool(); // refresh model-facing egress / disabled description
+      log({ event: "settings-changed", enabled: settings.enabled, backend: settings.backend });
+      ctx.ui.notify(describe() + "\nSaved for reload and future launches; other open sessions are unchanged.",
+        settings.enabled && !getScorer().usable().ok ? "warning" : "info");
+    },
+  });
 
   // COLD START — first user message of the session, before the first LLM call.
   // SYNCHRONOUS by design: the initial prefill must contain the hint.
   // Failure = silence, never a block.
   const coldDone = new Set<string>();
   (pi as PiOn).on?.("before_agent_start", async (event: any, ctx: any) => {
+    if (!active || !settings.enabled) return;
     const prompt: string = event?.prompt ?? "";
     if (prompt.length < COLD_MIN_PROMPT_CHARS || prompt.startsWith("/")) return;
     let sessionFile = "unknown";
@@ -389,7 +484,8 @@ export default (pi: unknown): void => {
     busy = true;
     log({ start: true, trigger: "cold-start", prompt_chars: prompt.length });
     try {
-      const ready = scorer?.usable() ?? scorerUnusable;
+      const scorer = getScorer();
+      const ready = scorer.usable();
       if (!ready.ok || !existsSync(INDEX)) {
         throw new Error(`missing: ${!ready.ok ? ready.why + " " : ""}${!existsSync(INDEX) ? INDEX : ""}`);
       }
@@ -408,8 +504,9 @@ export default (pi: unknown): void => {
         cost: cost ?? null,
         top5: rows.slice(0, 5).map((r) => `${r.id}:${r.score.toFixed(2)}`),
       });
+      if (!active) return;
       return {
-        message: { customType: "memory_relevance", content: buildRelevanceBlock(rows), display: false },
+        message: { customType: "memory_relevance", content: buildRelevanceBlock(rows, scorer.backend), display: false },
       };
     } catch (e) {
       log({ ok: false, trigger: "cold-start", error: String(e instanceof Error ? e.message : e).slice(0, 300) });
@@ -426,6 +523,7 @@ export default (pi: unknown): void => {
   // silent while waiting: setStatus. Failure = skip + log, the agent resumes
   // without the hint.
   (pi as PiOn).on?.("session_compact", async (event: any, ctx: any) => {
+    if (!active || !settings.enabled) return;
     const status = (text: string | undefined): void => {
       try {
         ctx?.ui?.setStatus?.("jev-relevance", text);
@@ -457,14 +555,16 @@ export default (pi: unknown): void => {
       status("jev-relevance: scoring memories… (~15 s)");
       log({ start: true, summary_chars: summary.length });
       try {
-        const ready = scorer?.usable() ?? scorerUnusable;
+        const scorer = getScorer();
+        const ready = scorer.usable();
         if (!ready.ok || !existsSync(INDEX)) {
           throw new Error(`missing: ${!ready.ok ? ready.why + " " : ""}${!existsSync(INDEX) ? INDEX : ""}`);
         }
         const mems = loadIndex();
         const { rows, wallS, anchor, cost } = await scorer!.score(summary, mems, "vcc", { timeoutS: JEV_TIMEOUT_S });
         if (rows.length === 0) throw new Error("0 scored rows");
-        deliver(pi, rows);
+        if (!active) return;
+        deliver(pi, rows, scorer.backend);
         log({
           ok: true,
           backend: scorer!.backend,
@@ -486,11 +586,11 @@ export default (pi: unknown): void => {
 
   // ON-DEMAND — `memory_relevance` tool (query-driven, pull). See header §3.
   const piTools = pi as { registerTool?: (t: Record<string, unknown>) => void };
-  piTools.registerTool?.({
+  const registerMemoryTool = (): void => { piTools.registerTool?.({
     name: "memory_relevance",
     label: "Memory relevance",
     description:
-      `Score your long-term memory files (e.g. ~/.pi/agent/memory/*.md) for relevance to a question YOU formulate, via a logit-level scorer (~15-35 s local, ~1 s hosted; ${scorerBackend() === "jev" ? "the scoring state is sent to the hosted JEV service" : scorerBackend() === "local" ? "no third-party egress with a local scorer endpoint" : "scoring is disabled because PI_JEV_BACKEND is invalid"}). ` +
+      `Score your long-term memory files (e.g. ~/.pi/agent/memory/*.md) for relevance to a question YOU formulate, via a logit-level scorer (~15-35 s local, ~1 s hosted; ${!settings.enabled ? "currently OFF — do not call until the user enables /relevance" : settings.backend === "jev" ? "the scoring state is sent to the hosted JEV service" : "no third-party egress with a local scorer endpoint"}). ` +
       "Returns the FULL ranking of all memory files (sorted, graduated scores — the gradient shows where to cut). SLOW — call at most once per task, only when you suspect a memory file holds needed context and your static index lines don't tell you which. " +
       "Scores are informational only: afterwards, read whichever file(s) you choose with the read tool — nothing is injected.",
     parameters: {
@@ -506,13 +606,15 @@ export default (pi: unknown): void => {
       additionalProperties: false,
     },
     async execute(_toolCallId: string, params: { question?: string }) {
+      if (!active) throw new Error("memory_relevance: extension runtime closed");
+      const scorer = getScorer(); // OFF before index, CLI, HTTP or busy state
       const question = (params?.question ?? "").trim();
       if (!question) throw new Error("memory_relevance: empty question");
       if (busy) throw new Error("memory_relevance: scoring already running (busy)");
       busy = true;
       log({ start: true, trigger: "query", question_chars: question.length });
       try {
-        const ready = scorer?.usable() ?? scorerUnusable;
+        const ready = scorer.usable();
         if (!ready.ok || !existsSync(INDEX)) {
           throw new Error(`missing: ${!ready.ok ? ready.why + " " : ""}${!existsSync(INDEX) ? INDEX : ""}`);
         }
@@ -529,8 +631,9 @@ export default (pi: unknown): void => {
           cost: cost ?? null,
           top5: rows.slice(0, 5).map((r) => `${r.id}:${r.score.toFixed(2)}`),
         });
+        if (!active) throw new Error("memory_relevance: extension runtime closed");
         return {
-          content: [{ type: "text", text: buildRelevanceBlock(rows, rows.length) }],
+          content: [{ type: "text", text: buildRelevanceBlock(rows, scorer.backend, rows.length) }],
           details: { wall_s: Number(wallS.toFixed(1)), n: rows.length },
         };
       } catch (e) {
@@ -540,5 +643,6 @@ export default (pi: unknown): void => {
         busy = false;
       }
     },
-  });
+  }); };
+  registerMemoryTool();
 };
