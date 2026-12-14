@@ -1,6 +1,6 @@
 ---
 name: jev
-description: Signal de vérification factuelle typé — noul/choice scorés sur les logits natifs du Qwen3.8 local (par défaut, ~2 s/branche, zéro egress) ou l'API Jev/TypeSafe officielle (référence de calibration, ~0,7 s + queue 180-270 s possible). À charger pour tout doute factuel avant écriture mémoire, avant de déclarer terminé, avant une action irréversible — « est-ce que ça contredit ce qui est enregistré ? », « est-ce supporté par l'état ? », « vérification de cohérence ». 6 canaris de régression embarqués (selftest). Ne bloque jamais la session — timeout = skip (exit 2).
+description: "EN PAUSE depuis le 2026-11-01 (projet JEV, backend local configuré sur :5000, muet) — ne charger que sur demande explicite de dax. Signal de vérification factuelle typé : questions noul/choice scorées sur les logits natifs d'un modèle local, ou l'API Jev/TypeSafe officielle (référence de calibration). Usage visé : doute factuel avant écriture mémoire, avant de déclarer terminé, avant une action irréversible. Ne bloque jamais la session — timeout = skip (exit 2)."
 ---
 
 # jev — classifieur factuel typé
