@@ -1,6 +1,6 @@
 ---
 name: jev
-description: "EN PAUSE depuis le 2026-11-01 (projet JEV, backend local configuré sur :5000, muet) — ne charger que sur demande explicite de dax. Signal de vérification factuelle typé : questions noul/choice scorées sur les logits natifs d'un modèle local, ou l'API Jev/TypeSafe officielle (référence de calibration). Usage visé : doute factuel avant écriture mémoire, avant de déclarer terminé, avant une action irréversible. Ne bloque jamais la session — timeout = skip (exit 2)."
+description: "EN PAUSE depuis le 2026-11-01 (projet JEV ; son backend local :5000 sert depuis le 2026-12-15 un autre modèle que le Qwen3.8 du protocole, scores non calibrés) — ne charger que sur demande explicite de dax. Signal de vérification factuelle typé : questions noul/choice scorées sur les logits natifs d'un modèle local, ou l'API Jev/TypeSafe officielle (référence de calibration). Usage visé : doute factuel avant écriture mémoire, avant de déclarer terminé, avant une action irréversible. Ne bloque jamais la session — timeout = skip (exit 2)."
 ---
 
 # jev — classifieur factuel typé
